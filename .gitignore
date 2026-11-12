@@ -1,0 +1,11 @@
+# data and outputs (derived from iEEG.org; don't publish)
+outputs/
+# credentials
+*.bin
+# environments and clutter
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+*.egg-info/
+.DS_Store
+config.yaml
