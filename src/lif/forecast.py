@@ -15,10 +15,13 @@ ALPHAS = (0.1, 1, 10, 100, 1e3, 1e4, 1e5)   # ridge penalties tried; chosen with
 
 
 # ---------- data preparation ----------
-def prepare(X, max_nan_ch=0.2):
-    """Keep channels with <= max_nan_ch missing; fill remaining gaps by linear interpolation in time."""
-    ch_ok = np.isnan(X).mean(0) <= max_nan_ch
-    X = pd.DataFrame(X[:, ch_ok]).interpolate(limit_direction="both").to_numpy()
+def prepare(X, max_nan_ch=0.2, rows=None):
+    """Keep channels with <= max_nan_ch missing (counted on `rows`, e.g. the training day; default all rows);
+    fill remaining gaps with the last good value (causal), then the first good value for leading gaps.
+    For the forecasting notebooks use prep.load_series, which also builds the live / retrospective masks."""
+    rows = slice(None) if rows is None else rows
+    ch_ok = np.isnan(X[rows]).mean(0) <= max_nan_ch
+    X = pd.DataFrame(X[:, ch_ok]).ffill().bfill().to_numpy()
     return X, ch_ok
 
 
@@ -109,11 +112,14 @@ def level_name(level):
 # ---------- one experiment ----------
 def run(Xraw, clock_h, train, test, horizons=(1, 5, 15, 30), ks=(0, 1, 2, 3, 5, 10, 20), p=3,
         bad=None, alphas=ALPHAS, labels=None, use_tod=True, level_win=None, level=None, keep_preds=False,
-        univariate_only=False):
+        univariate_only=False, bad_retro=None):
     """Fit on windows in `train` (slice), score on targets in `test` (slice).
     Xraw: windows x channels (already prepared). clock_h: clock time (h) of each window.
-    bad: optional boolean per window (e.g. peri-seizure, artifact); origins whose lags or target are bad are skipped,
-        and bad training windows are left out of the standardization and the PCA.
+    bad: boolean per window known in real time (the 'live' mask: artifacts, windows after them, missing values).
+        Forecast origins in the test period whose lags are bad are skipped.
+    bad_retro: optional, a superset of bad that also uses hindsight (e.g. windows just BEFORE an artifact). Used for
+        everything that may look back: training windows (standardization, PCA, training origins and targets) and
+        test-period TARGETS. Default: same as bad.
     use_tod: add time-of-day terms. Turn off when training covers < 24 h (a daily cycle can't be estimated).
     level: how the non-stationary part is removed (see level_and_input): None, ('mean', w), ('ewm', hl), ('diff',).
         level_win=w is shorthand for level=('mean', w). Models see lags of R and forecast X[t+h] - M[t];
@@ -130,14 +136,16 @@ def run(Xraw, clock_h, train, test, horizons=(1, 5, 15, 30), ks=(0, 1, 2, 3, 5, 
         level = ("mean", level_win)
     M, R = level_and_input(Xraw, level)
     bad = np.zeros(T, bool) if bad is None else np.asarray(bad, bool)
+    retro = bad.copy() if bad_retro is None else (np.asarray(bad_retro, bool) | bad)
     tr_rows = np.arange(train.start, train.stop)
-    tr_rows = tr_rows[~bad[tr_rows]]                 # standardization and PCA ignore bad (e.g. artifact) windows
+    tr_rows = tr_rows[~retro[tr_rows]]               # standardization and PCA ignore bad (e.g. artifact) windows
     mu, sd = R[tr_rows].mean(0), R[tr_rows].std(0)
     Z = (R - mu) / sd                               # model inputs, standardized
     L = lagged(Z, p)
     D = tod(clock_h) if use_tod else np.zeros((T, 1))   # a constant column = no time-of-day information
     span = p + (1 if level is not None and level[0] == "diff" else 0)   # a difference also uses the window before
-    bad_lag = np.convolve(bad.astype(float), np.ones(span), mode="full")[:T] > 0
+    lagmask = lambda b: np.convolve(b.astype(float), np.ones(span), mode="full")[:T] > 0
+    bad_lag, retro_lag = lagmask(bad), lagmask(retro)
     labels = list(range(n)) if labels is None else list(labels)
 
     if not univariate_only:
@@ -159,9 +167,10 @@ def run(Xraw, clock_h, train, test, horizons=(1, 5, 15, 30), ks=(0, 1, 2, 3, 5, 
     rows, kept, ar_fits = [], {}, {}
     for h in horizons:
         o = np.arange(span - 1, T - h)
-        o = o[~bad_lag[o] & ~bad[o + h]]
-        tr = o[(o + h >= train.start) & (o + h < train.stop) & (o >= train.start + span - 1)]
-        te = o[(o + h >= test.start) & (o + h < test.stop)]
+        o_tr = o[~retro_lag[o] & ~retro[o + h]]          # training: hindsight allowed
+        o_te = o[~bad_lag[o] & ~retro[o + h]]            # test: inputs as known live; targets judged in hindsight
+        tr = o_tr[(o_tr + h >= train.start) & (o_tr + h < train.stop) & (o_tr >= train.start + span - 1)]
+        te = o_te[(o_te + h >= test.start) & (o_te + h < test.stop)]
         if len(tr) < 20 or len(te) < 5:
             continue
         tgt = lambda oo: (Xraw[oo + h] - M[oo] - mu) / sd    # target in model units
